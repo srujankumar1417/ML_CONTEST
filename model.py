@@ -2,7 +2,6 @@ import numpy as np
 import pandas as pd
 from sklearn.linear_model import LinearRegression
 
-
 number_cols = [
     "ambient_temp_c",
     "relative_humidity_pct",
@@ -13,162 +12,75 @@ number_cols = [
     "hour_of_day",
 ]
 
-bad_values = [
-    "",
-    "na",
-    "n/a",
-    "null",
-    "none",
-    "nan",
-    "tbd",
-    "error",
-    "corrupt_sensor",
-    "missing",
-    "err_read",
-    "--",
-    "unknown",
-]
 
-
-def clean_number(value):
-    if pd.isna(value):
-        return np.nan
-
-    text = str(value).strip()
-    if text.lower() in bad_values:
-        return np.nan
-
-    text = text.replace("units", "").replace("MW", "").strip()
-
-    if text.endswith(",0") and "." in text:
-        text = text[:-2]
-    elif "," in text and "." not in text:
-        text = text.replace(",", ".")
-
-    try:
-        return float(text)
-    except ValueError:
-        return np.nan
-
-
-def clean_weekend(value):
-    if pd.isna(value):
-        return np.nan
-
-    text = str(value).strip().lower()
-    if text in ["1", "1.0", "yes", "true"]:
-        return 1.0
-    if text in ["0", "0.0", "no", "false"]:
-        return 0.0
-    return np.nan
-
-
-def clean_zone(value):
-    if pd.isna(value):
-        return "unknown"
-
-    text = str(value).strip().lower()
-    if text in bad_values:
-        return "unknown"
-    return text
+def to_number(col):
+    s = col.astype(str).str.strip()
+    s = s.str.replace("units", "", regex=False)
+    s = s.str.replace("MW", "", regex=False).str.strip()
+    s = s.str.replace(",0$", "", regex=True)
+    s = s.str.replace(",", ".", regex=False)
+    return pd.to_numeric(s, errors="coerce")
 
 
 def clean_data(df):
-    data = df.copy()
-
-    if "record_id" in data.columns:
-        data = data.drop(columns=["record_id"])
-    if "peak_load_mw" in data.columns:
-        data = data.drop(columns=["peak_load_mw"])
+    data = df.drop(columns=["record_id", "peak_load_mw"], errors="ignore").copy()
 
     for col in number_cols:
         if col in data.columns:
-            data[col] = data[col].apply(clean_number)
+            data[col] = to_number(data[col])
 
     if "is_weekend" in data.columns:
-        data["is_weekend"] = data["is_weekend"].apply(clean_weekend)
+        w = data["is_weekend"].astype(str).str.strip().str.lower()
+        data["is_weekend"] = w.map({
+            "1": 1.0, "1.0": 1.0, "yes": 1.0, "true": 1.0,
+            "0": 0.0, "0.0": 0.0, "no": 0.0, "false": 0.0,
+        })
 
     if "substation_zone" in data.columns:
-        data["substation_zone"] = data["substation_zone"].apply(clean_zone)
+        z = data["substation_zone"].astype(str).str.strip().str.lower()
+        z = z.replace(["", "na", "n/a", "null", "none", "nan", "--"], "unknown")
+        data["substation_zone"] = z
+        data = pd.get_dummies(data, columns=["substation_zone"], dtype=float)
 
     return data
 
 
 def train_gridvolt(X_train, y_train):
-    train_x = X_train.reset_index(drop=True).copy()
-    train_y = pd.Series(y_train).reset_index(drop=True).apply(clean_number)
+    X = X_train.reset_index(drop=True)
+    y = to_number(pd.Series(y_train).reset_index(drop=True))
 
-    valid_rows = train_y.notna()
-    train_x = train_x[valid_rows].copy()
-    train_y = train_y[valid_rows].copy()
+    X = X[y.notna()].copy()
+    y = y[y.notna()].copy()
 
-    train_x["peak_load_mw_clean"] = train_y
-    train_x = train_x.drop_duplicates().reset_index(drop=True)
-    train_y = train_x["peak_load_mw_clean"]
-    train_x = train_x.drop(columns=["peak_load_mw_clean"])
+    X = clean_data(X)
 
-    X = clean_data(train_x)
+    cols = [c for c in number_cols if c in X.columns]
+    low = X[cols].quantile(0.02)
+    high = X[cols].quantile(0.98)
+    X[cols] = X[cols].clip(low, high, axis=1)
 
-    limits = {}
-    medians = {}
+    medians = X.median().fillna(0.0)
+    X = X.fillna(medians)
 
-    for col in number_cols:
-        if col in X.columns:
-            low = X[col].quantile(0.02)
-            high = X[col].quantile(0.98)
-            limits[col] = (low, high)
+    model = LinearRegression()
+    model.fit(X, y)
 
-            if not pd.isna(low) and not pd.isna(high):
-                X[col] = X[col].clip(lower=low, upper=high)
-
-            med = X[col].median()
-            if pd.isna(med):
-                med = 0.0
-            medians[col] = float(med)
-            X[col] = X[col].fillna(medians[col])
-
-    if "is_weekend" in X.columns:
-        med = X["is_weekend"].median()
-        if pd.isna(med):
-            med = 0.0
-        medians["is_weekend"] = float(med)
-        X["is_weekend"] = X["is_weekend"].fillna(medians["is_weekend"])
-
-    if "substation_zone" in X.columns:
-        X = pd.get_dummies(X, columns=["substation_zone"], dtype=float)
-
-    train_columns = list(X.columns)
-
-    reg = LinearRegression()
-    reg.fit(X, train_y)
-
-    model_gv = {
-        "model": reg,
-        "limits": limits,
+    return {
+        "model": model,
+        "cols": cols,
+        "low": low,
+        "high": high,
         "medians": medians,
-        "columns": train_columns,
+        "columns": list(X.columns),
     }
-    return model_gv
 
 
 def predict_gridvolt(model, X_test):
     X = clean_data(X_test)
-
-    for col in model["limits"]:
-        if col in X.columns:
-            low, high = model["limits"][col]
-            if not pd.isna(low) and not pd.isna(high):
-                X[col] = X[col].clip(lower=low, upper=high)
-            X[col] = X[col].fillna(model["medians"][col])
-
-    if "is_weekend" in X.columns and "is_weekend" in model["medians"]:
-        X["is_weekend"] = X["is_weekend"].fillna(model["medians"]["is_weekend"])
-
-    if "substation_zone" in X.columns:
-        X = pd.get_dummies(X, columns=["substation_zone"], dtype=float)
-
     X = X.reindex(columns=model["columns"], fill_value=0.0)
-    X = X.fillna(0.0)
 
-    preds_gv = model["model"].predict(X)
-    return np.array(preds_gv, dtype=float)
+    cols = model["cols"]
+    X[cols] = X[cols].clip(model["low"], model["high"], axis=1)
+    X = X.fillna(model["medians"]).fillna(0.0)
+
+    return np.array(model["model"].predict(X), dtype=float)
